@@ -2496,7 +2496,7 @@ namespace glTFRuntime
  * the parser is).
  *
  * Caching: decoded buffers, sparse accessors, meshes, materials, skeletons and textures are cached
- * per index. UObject caches are opt-in per call through FglTFRuntimeConfig/*Config CacheMode, the
+ * per index. UObject caches are opt-in per call through FglTFRuntimeConfig / *Config CacheMode, the
  * byte level ones (buffers, bufferViews, sparse accessors) are always on since they back the
  * FglTFRuntimeBlob views handed out to callers. ClearCache() drops all of them and invalidates
  * every blob previously returned.
