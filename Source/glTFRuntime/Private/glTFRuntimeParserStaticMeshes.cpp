@@ -1,6 +1,8 @@
 // Copyright 2020-2022, Roberto De Ioris.
 
 #include "glTFRuntimeParser.h"
+#include "glTFRuntimeCollisionDataProvider.h"
+#include "Engine/CollisionProfile.h"
 #include "MeshDescription.h"
 #include "StaticMeshAttributes.h"
 #include "StaticMeshOperations.h"
@@ -984,6 +986,58 @@ UStaticMesh* FglTFRuntimeParser::FinalizeStaticMesh(TSharedRef<FglTFRuntimeStati
 	RenderData->Bounds = StaticMeshContext->BoundingBoxAndSphere;
 	StaticMesh->CalculateExtendedBounds();
 
+	// collision proxy nodes replace the configured collision; like complex collision they can only be cooked in a game world
+	const bool bHasCollisionTriangles = StaticMeshContext->CollisionIndices.Num() > 0;
+	const bool bHasCollisionHulls = StaticMeshContext->CollisionConvexHulls.Num() > 0;
+	const bool bUseCollisionProxies = (bHasCollisionTriangles || bHasCollisionHulls) && StaticMeshConfig.Outer && StaticMesh->GetWorld() && StaticMesh->GetWorld()->IsGameWorld();
+	if ((bHasCollisionTriangles || bHasCollisionHulls) && !bUseCollisionProxies)
+	{
+		AddError("FinalizeStaticMesh", "Unable to build collision from proxy nodes without a valid StaticMesh Outer in a game world, using the configured collision instead");
+	}
+
+	if (bUseCollisionProxies)
+	{
+		// follow the pivot repositioning applied to the render vertices
+		auto ApplyPivot = [&StaticMeshConfig, &StaticMeshContext](FVector& Position)
+			{
+				if (StaticMeshConfig.PivotPosition == EglTFRuntimePivotPosition::CustomTransform)
+				{
+					Position = StaticMeshConfig.CustomPivotTransform.InverseTransformPosition(Position);
+				}
+				else
+				{
+					Position -= StaticMeshContext->LOD0PivotDelta;
+				}
+			};
+		for (FVector& Position : StaticMeshContext->CollisionVertices)
+		{
+			ApplyPivot(Position);
+		}
+		for (TArray<FVector>& Hull : StaticMeshContext->CollisionConvexHulls)
+		{
+			for (FVector& Position : Hull)
+			{
+				ApplyPivot(Position);
+			}
+		}
+	}
+
+	if (bUseCollisionProxies && bHasCollisionTriangles)
+	{
+		// a body setup cooks its triangles from its outer, so outer it to the proxy triangles instead of the render data
+		UglTFRuntimeCollisionDataProvider* CollisionDataProvider = NewObject<UglTFRuntimeCollisionDataProvider>(StaticMesh);
+		CollisionDataProvider->SetTriangles(StaticMeshContext->CollisionVertices, StaticMeshContext->CollisionIndices);
+		StaticMeshContext->CollisionVertices.Empty();
+		StaticMeshContext->CollisionIndices.Empty();
+
+		BodySetup = NewObject<UBodySetup>(CollisionDataProvider);
+		BodySetup->DefaultInstance.SetCollisionProfileName(UCollisionProfile::BlockAll_ProfileName);
+		BodySetup->BodySetupGuid = FGuid::NewGuid();
+		// proxies are approximations whose winding may not be consistent, let traces hit both sides
+		BodySetup->bDoubleSidedGeometry = true;
+		StaticMesh->SetBodySetup(BodySetup);
+	}
+
 	if (!BodySetup)
 	{
 		StaticMesh->CreateBodySetup();
@@ -996,15 +1050,32 @@ UStaticMesh* FglTFRuntimeParser::FinalizeStaticMesh(TSharedRef<FglTFRuntimeStati
 
 	BodySetup->bHasCookedCollisionData = false;
 
-	BodySetup->bNeverNeedsCookedCollisionData = !StaticMeshConfig.bBuildComplexCollision;
+	BodySetup->bNeverNeedsCookedCollisionData = !StaticMeshConfig.bBuildComplexCollision && !bUseCollisionProxies;
 
 	BodySetup->bMeshCollideAll = false;
 
 	BodySetup->CollisionTraceFlag = StaticMeshConfig.CollisionComplexity;
+	if (bUseCollisionProxies)
+	{
+		// every proxy shape must answer both simple and complex queries; with both kinds, hulls answer simple and triangles complex
+		if (bHasCollisionTriangles && bHasCollisionHulls)
+		{
+			BodySetup->CollisionTraceFlag = ECollisionTraceFlag::CTF_UseDefault;
+		}
+		else if (bHasCollisionTriangles)
+		{
+			BodySetup->CollisionTraceFlag = ECollisionTraceFlag::CTF_UseComplexAsSimple;
+		}
+		else
+		{
+			BodySetup->CollisionTraceFlag = ECollisionTraceFlag::CTF_UseSimpleAsComplex;
+		}
+	}
 
 	BodySetup->InvalidatePhysicsData();
 
-	if (StaticMeshConfig.bBuildSimpleCollision)
+	// a bounds box would block every trace around the proxies
+	if (StaticMeshConfig.bBuildSimpleCollision && !bUseCollisionProxies)
 	{
 		FKBoxElem BoxElem;
 		BoxElem.Center = RenderData->Bounds.Origin;
@@ -1033,7 +1104,30 @@ UStaticMesh* FglTFRuntimeParser::FinalizeStaticMesh(TSharedRef<FglTFRuntimeStati
 		BodySetup->AggGeom.SphereElems.Add(SphereElem);
 	}
 
-	if (StaticMeshConfig.bBuildComplexCollision || StaticMeshConfig.CollisionComplexity == ECollisionTraceFlag::CTF_UseComplexAsSimple)
+	if (bUseCollisionProxies)
+	{
+		BodySetup->bGenerateMirroredCollision = false;
+		for (TArray<FVector>& Hull : StaticMeshContext->CollisionConvexHulls)
+		{
+			FKConvexElem ConvexElem;
+			ConvexElem.VertexData = MoveTemp(Hull);
+			ConvexElem.UpdateElemBox();
+			BodySetup->AggGeom.ConvexElems.Add(MoveTemp(ConvexElem));
+		}
+		StaticMeshContext->CollisionConvexHulls.Empty();
+
+		// the async loader cooks on a worker and hands the mesh over once done (navigation collision needs the cooked data now)
+		if (StaticMeshContext->bCookCollisionProxiesAsync && !StaticMeshConfig.bBuildNavCollision)
+		{
+			StaticMeshContext->bCollisionProxiesCookPending = true;
+		}
+		else
+		{
+			BodySetup->CreatePhysicsMeshes();
+			ValidateCollisionProxiesCook(StaticMesh);
+		}
+	}
+	else if (StaticMeshConfig.bBuildComplexCollision || StaticMeshConfig.CollisionComplexity == ECollisionTraceFlag::CTF_UseComplexAsSimple)
 	{
 		if (!StaticMesh->bAllowCPUAccess || !StaticMeshConfig.Outer || !StaticMesh->GetWorld() || !StaticMesh->GetWorld()->IsGameWorld())
 		{
@@ -1389,6 +1483,121 @@ UStaticMesh* FglTFRuntimeParser::LoadStaticMeshByName(const FString Name, const 
 	return nullptr;
 }
 
+void FglTFRuntimeParser::ValidateCollisionProxiesCook(UStaticMesh* StaticMesh)
+{
+	UBodySetup* BodySetup = StaticMesh->GetBodySetup();
+
+	// triangles are present unless the hulls answer complex queries too
+	const bool bHasCollisionTriangles = BodySetup->CollisionTraceFlag != ECollisionTraceFlag::CTF_UseSimpleAsComplex;
+	const bool bCookedTriangles = BodySetup->TriMeshGeometries.Num() > 0;
+	bool bCookedHull = false;
+	for (const FKConvexElem& ConvexElem : BodySetup->AggGeom.ConvexElems)
+	{
+		if (ConvexElem.GetChaosConvexMesh().IsValid())
+		{
+			bCookedHull = true;
+		}
+	}
+
+	if ((bHasCollisionTriangles && !bCookedTriangles) || (BodySetup->AggGeom.ConvexElems.Num() > 0 && !bCookedHull))
+	{
+		AddError("FinalizeStaticMesh", "Unable to cook the collision proxy nodes, falling back to a bounds box");
+		const FBoxSphereBounds& Bounds = StaticMesh->GetRenderData()->Bounds;
+		BodySetup->AggGeom.ConvexElems.Empty();
+		FKBoxElem BoxElem;
+		BoxElem.Center = Bounds.Origin;
+		BoxElem.X = Bounds.BoxExtent.X * 2.0f;
+		BoxElem.Y = Bounds.BoxExtent.Y * 2.0f;
+		BoxElem.Z = Bounds.BoxExtent.Z * 2.0f;
+		BodySetup->AggGeom.BoxElems.Add(BoxElem);
+		BodySetup->CollisionTraceFlag = ECollisionTraceFlag::CTF_UseSimpleAsComplex;
+		BodySetup->bNeverNeedsCookedCollisionData = true;
+		BodySetup->InvalidatePhysicsData();
+	}
+}
+
+bool FglTFRuntimeParser::IsCollisionProxyNode(const FglTFRuntimeNode& Node, const FglTFRuntimeStaticMeshConfig& StaticMeshConfig) const
+{
+	const FString& ConvexPrefix = StaticMeshConfig.ConvexCollisionNodePrefix;
+	const FString& ComplexPrefix = StaticMeshConfig.ComplexCollisionNodePrefix;
+	return (!ConvexPrefix.IsEmpty() && Node.Name.StartsWith(ConvexPrefix, ESearchCase::CaseSensitive)) ||
+		(!ComplexPrefix.IsEmpty() && Node.Name.StartsWith(ComplexPrefix, ESearchCase::CaseSensitive));
+}
+
+void FglTFRuntimeParser::LoadCollisionProxyNode(const FglTFRuntimeNode& Node, TSharedRef<FJsonObject> JsonMeshObject, FglTFRuntimeStaticMeshContext& StaticMeshContext)
+{
+	const FglTFRuntimeStaticMeshConfig& StaticMeshConfig = StaticMeshContext.StaticMeshConfig;
+
+	// only positions are needed; LoadPrimitives (unlike LoadMeshIntoMeshLOD) skips LODsCache,
+	// so a mesh shared with a render node does not end up cached without its materials
+	FglTFRuntimeMaterialsConfig MaterialsConfig = StaticMeshConfig.MaterialsConfig;
+	MaterialsConfig.bSkipLoad = true;
+	TArray<FglTFRuntimePrimitive> Primitives;
+	if (!LoadPrimitives(JsonMeshObject, Primitives, MaterialsConfig, false))
+	{
+		AddError("LoadCollisionProxyNode()", FString::Printf(TEXT("Unable to load collision proxy node \"%s\""), *Node.Name));
+		return;
+	}
+
+	FglTFRuntimeNode CurrentNode = Node;
+	FTransform NodeTransform = CurrentNode.Transform;
+	while (CurrentNode.ParentIndex != INDEX_NONE)
+	{
+		if (!LoadNode(CurrentNode.ParentIndex, CurrentNode))
+		{
+			AddError("LoadCollisionProxyNode()", FString::Printf(TEXT("Unable to load the parents of collision proxy node \"%s\""), *Node.Name));
+			return;
+		}
+		NodeTransform *= CurrentNode.Transform;
+	}
+
+	const FString& ConvexPrefix = StaticMeshConfig.ConvexCollisionNodePrefix;
+	const bool bIsConvex = !ConvexPrefix.IsEmpty() && Node.Name.StartsWith(ConvexPrefix, ESearchCase::CaseSensitive);
+
+	for (const FglTFRuntimePrimitive& Primitive : Primitives)
+	{
+		// points and lines have no surface to collide with
+		if (Primitive.Mode < 4)
+		{
+			continue;
+		}
+
+		if (bIsConvex)
+		{
+			if (Primitive.Positions.Num() < 4)
+			{
+				AddError("LoadCollisionProxyNode()", FString::Printf(TEXT("Convex collision proxy node \"%s\" has a primitive with less than 4 vertices, skipped"), *Node.Name));
+				continue;
+			}
+
+			TArray<FVector>& Hull = StaticMeshContext.CollisionConvexHulls.AddDefaulted_GetRef();
+			Hull.Reserve(Primitive.Positions.Num());
+			for (const FVector& Position : Primitive.Positions)
+			{
+				Hull.Add(NodeTransform.TransformPosition(Position));
+			}
+			continue;
+		}
+
+		const uint32 BaseIndex = StaticMeshContext.CollisionVertices.Num();
+		StaticMeshContext.CollisionVertices.Reserve(BaseIndex + Primitive.Positions.Num());
+		for (const FVector& Position : Primitive.Positions)
+		{
+			StaticMeshContext.CollisionVertices.Add(NodeTransform.TransformPosition(Position));
+		}
+
+		// strips and fans are already converted to triangle lists by LoadPrimitive
+		const int32 NumTriangleIndices = Primitive.Indices.Num() - (Primitive.Indices.Num() % 3);
+		StaticMeshContext.CollisionIndices.Reserve(StaticMeshContext.CollisionIndices.Num() + NumTriangleIndices);
+		for (int32 Index = 0; Index < NumTriangleIndices; Index += 3)
+		{
+			// same winding as the render data built by LoadStaticMesh_Internal
+			StaticMeshContext.CollisionIndices.Add(BaseIndex + Primitive.Indices[Index]);
+			StaticMeshContext.CollisionIndices.Add(BaseIndex + Primitive.Indices[Index + (StaticMeshConfig.bReverseWinding ? 2 : 1)]);
+			StaticMeshContext.CollisionIndices.Add(BaseIndex + Primitive.Indices[Index + (StaticMeshConfig.bReverseWinding ? 1 : 2)]);
+		}
+	}
+}
 
 UStaticMesh* FglTFRuntimeParser::LoadStaticMeshRecursive(const FString& NodeName, const TArray<FString>& ExcludeNodes, const FglTFRuntimeStaticMeshConfig& StaticMeshConfig)
 {
@@ -1447,6 +1656,12 @@ UStaticMesh* FglTFRuntimeParser::LoadStaticMeshRecursive(const FString& NodeName
 				return nullptr;
 			}
 
+			if (IsCollisionProxyNode(ChildNode, StaticMeshConfig))
+			{
+				LoadCollisionProxyNode(ChildNode, JsonMeshObject.ToSharedRef(), StaticMeshContext.Get());
+				continue;
+			}
+
 			FglTFRuntimeMeshLOD* LOD = nullptr;
 			if (!LoadMeshIntoMeshLOD(JsonMeshObject.ToSharedRef(), LOD, StaticMeshConfig.MaterialsConfig))
 			{
@@ -1492,6 +1707,7 @@ void FglTFRuntimeParser::LoadStaticMeshRecursiveAsync(const FString& NodeName, c
 {
 
 	TSharedRef<FglTFRuntimeStaticMeshContext, ESPMode::ThreadSafe> StaticMeshContext = MakeShared<FglTFRuntimeStaticMeshContext, ESPMode::ThreadSafe>(AsShared(), -1, StaticMeshConfig);
+	StaticMeshContext->bCookCollisionProxiesAsync = true;
 
 
 	Async(EAsyncExecution::Thread, [this, StaticMeshContext, StaticMeshConfig, ExcludeNodes, NodeName, AsyncCallback]()
@@ -1550,6 +1766,12 @@ void FglTFRuntimeParser::LoadStaticMeshRecursiveAsync(const FString& NodeName, c
 						return;
 					}
 
+					if (IsCollisionProxyNode(ChildNode, StaticMeshConfig))
+					{
+						LoadCollisionProxyNode(ChildNode, JsonMeshObject.ToSharedRef(), StaticMeshContext.Get());
+						continue;
+					}
+
 					FglTFRuntimeMeshLOD* LOD = nullptr;
 					if (!LoadMeshIntoMeshLOD(JsonMeshObject.ToSharedRef(), LOD, StaticMeshConfig.MaterialsConfig))
 					{
@@ -1589,6 +1811,27 @@ void FglTFRuntimeParser::LoadStaticMeshRecursiveAsync(const FString& NodeName, c
 					if (StaticMeshContext->StaticMesh)
 					{
 						StaticMeshContext->StaticMesh = StaticMeshContext->Parser->FinalizeStaticMesh(StaticMeshContext);
+					}
+
+					// cook the collision proxies off the game thread, handing the mesh over only once its collision is ready.
+					// If the body setup is destroyed first (world teardown) the engine drops the completion and the load with it.
+					if (StaticMeshContext->StaticMesh && StaticMeshContext->bCollisionProxiesCookPending)
+					{
+						StaticMeshContext->StaticMesh->GetBodySetup()->CreatePhysicsMeshesAsync(FOnAsyncPhysicsCookFinished::CreateLambda([StaticMeshContext, AsyncCallback](bool bSuccess)
+							{
+								UStaticMesh* StaticMesh = StaticMeshContext->StaticMesh;
+								StaticMeshContext->Parser->ValidateCollisionProxiesCook(StaticMesh);
+								if (UActorComponent* ActorComponent = Cast<UActorComponent>(StaticMesh->GetOuter()))
+								{
+									ActorComponent->RecreatePhysicsState();
+								}
+
+								AsyncCallback.ExecuteIfBound(StaticMesh);
+#if (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 2) || ENGINE_MAJOR_VERSION > 5
+								StaticMeshContext->UnregisterGCObject();
+#endif
+							}));
+						return;
 					}
 
 					AsyncCallback.ExecuteIfBound(StaticMeshContext->StaticMesh);
