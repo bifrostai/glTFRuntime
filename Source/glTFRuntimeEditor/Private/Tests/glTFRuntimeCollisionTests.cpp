@@ -77,6 +77,17 @@ namespace glTFRuntime::Tests::Collision
 	{
 		return StaticMesh->GetRenderData()->LODResources[0].GetNumTriangles();
 	}
+
+	// Bytes of proxy triangles still held by the body setup's collision data provider, -1 if the body setup has none
+	int64 GetRetainedCollisionProxyBytes(UStaticMesh* StaticMesh)
+	{
+		UObject* Outer = StaticMesh->GetBodySetup()->GetOuter();
+		if (!Outer || Outer->GetClass()->GetName() != TEXT("glTFRuntimeCollisionDataProvider"))
+		{
+			return -1;
+		}
+		return Outer->GetResourceSizeBytes(EResourceSizeMode::Exclusive);
+	}
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FglTFRuntimeTests_Collision_Proxies, "glTFRuntime.UnitTests.Collision.Proxies", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -94,6 +105,7 @@ bool FglTFRuntimeTests_Collision_Proxies::RunTest(const FString& Parameters)
 		TestEqual("Render triangles == 1", glTFRuntime::Tests::Collision::GetNumRenderTriangles(StaticMesh), 1);
 		TestEqual("CollisionTraceFlag == CTF_UseDefault", static_cast<int32>(BodySetup->CollisionTraceFlag.GetValue()), static_cast<int32>(ECollisionTraceFlag::CTF_UseDefault));
 		TestEqual("TriMeshGeometries.Num() == 1", BodySetup->TriMeshGeometries.Num(), 1);
+		TestEqual("Proxy triangles released after cooking", glTFRuntime::Tests::Collision::GetRetainedCollisionProxyBytes(StaticMesh), static_cast<int64>(0));
 		TestEqual("BoxElems.Num() == 0", BodySetup->AggGeom.BoxElems.Num(), 0);
 		if (TestEqual("ConvexElems.Num() == 1", BodySetup->AggGeom.ConvexElems.Num(), 1))
 		{
@@ -125,6 +137,7 @@ bool FglTFRuntimeTests_Collision_ComplexOnly::RunTest(const FString& Parameters)
 		TestEqual("Render triangles == 5", glTFRuntime::Tests::Collision::GetNumRenderTriangles(StaticMesh), 5);
 		TestEqual("CollisionTraceFlag == CTF_UseComplexAsSimple", static_cast<int32>(BodySetup->CollisionTraceFlag.GetValue()), static_cast<int32>(ECollisionTraceFlag::CTF_UseComplexAsSimple));
 		TestEqual("TriMeshGeometries.Num() == 1", BodySetup->TriMeshGeometries.Num(), 1);
+		TestEqual("Proxy triangles released after cooking", glTFRuntime::Tests::Collision::GetRetainedCollisionProxyBytes(StaticMesh), static_cast<int64>(0));
 		TestEqual("ConvexElems.Num() == 0", BodySetup->AggGeom.ConvexElems.Num(), 0);
 		TestEqual("BoxElems.Num() == 0", BodySetup->AggGeom.BoxElems.Num(), 0);
 	}
@@ -213,6 +226,7 @@ bool FglTFRuntimeTests_Collision_AsyncProxies::RunTest(const FString& Parameters
 			TestEqual("Render triangles == 1", glTFRuntime::Tests::Collision::GetNumRenderTriangles(Receiver.StaticMesh), 1);
 			TestEqual("TriMeshGeometries.Num() == 1 when handed over", Receiver.NumTriMeshesWhenLoaded, 1);
 			TestEqual("Cooked hulls == 1 when handed over", Receiver.NumCookedHullsWhenLoaded, 1);
+			TestEqual("Proxy triangles released after cooking", glTFRuntime::Tests::Collision::GetRetainedCollisionProxyBytes(Receiver.StaticMesh), static_cast<int64>(0));
 			TestEqual("CollisionTraceFlag == CTF_UseDefault", static_cast<int32>(BodySetup->CollisionTraceFlag.GetValue()), static_cast<int32>(ECollisionTraceFlag::CTF_UseDefault));
 			TestEqual("BoxElems.Num() == 0", BodySetup->AggGeom.BoxElems.Num(), 0);
 			TestEqual("Asset.GetErrors().Num() == 0", Asset.GetErrors().Num(), 0);

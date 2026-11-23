@@ -2906,7 +2906,7 @@ protected:
 
 	bool IsCollisionProxyNode(const FglTFRuntimeNode& Node, const FglTFRuntimeStaticMeshConfig& StaticMeshConfig) const;
 	void LoadCollisionProxyNode(const FglTFRuntimeNode& Node, TSharedRef<FJsonObject> JsonMeshObject, FglTFRuntimeStaticMeshContext& StaticMeshContext);
-	void ValidateCollisionProxiesCook(UStaticMesh* StaticMesh);
+	void FinishCollisionProxiesCook(UStaticMesh* StaticMesh);
 
 	UStaticMesh* LoadStaticMesh_Internal(TSharedRef<FglTFRuntimeStaticMeshContext, ESPMode::ThreadSafe> StaticMeshContext);
 	UMaterialInterface* LoadMaterial_Internal(const int32 Index, const FString& MaterialName, TSharedRef<FJsonObject> JsonMaterialObject, const FglTFRuntimeMaterialsConfig& MaterialsConfig, const bool bUseVertexColors, UMaterialInterface* ForceBaseMaterial);

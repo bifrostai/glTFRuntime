@@ -1,5 +1,7 @@
 #include "glTFRuntimeCollisionDataProvider.h"
 
+#include "glTFRuntimeParser.h"
+
 void UglTFRuntimeCollisionDataProvider::SetTriangles(const TArray<FVector>& InVertices, const TArray<uint32>& InIndices)
 {
 	Vertices.Reset(InVertices.Num());
@@ -16,6 +18,14 @@ void UglTFRuntimeCollisionDataProvider::SetTriangles(const TArray<FVector>& InVe
 		Triangle.v1 = InIndices[Index + 1];
 		Triangle.v2 = InIndices[Index + 2];
 	}
+	bTrianglesReleased = false;
+}
+
+void UglTFRuntimeCollisionDataProvider::ReleaseTriangles()
+{
+	Vertices.Empty();
+	Indices.Empty();
+	bTrianglesReleased = true;
 }
 
 bool UglTFRuntimeCollisionDataProvider::GetPhysicsTriMeshData(FTriMeshCollisionData* CollisionData, bool InUseAllTriData)
@@ -37,5 +47,16 @@ bool UglTFRuntimeCollisionDataProvider::GetPhysicsTriMeshData(FTriMeshCollisionD
 
 bool UglTFRuntimeCollisionDataProvider::ContainsPhysicsTriMeshData(bool InUseAllTriData) const
 {
+	if (bTrianglesReleased)
+	{
+		// a second cook (after InvalidatePhysicsData) would silently leave the mesh without triangle collision
+		UE_LOG(LogGLTFRuntime, Warning, TEXT("Collision proxy triangles of %s were released after cooking and can not be cooked again"), *GetPathNameSafe(GetOuter()));
+	}
 	return Vertices.Num() > 0 && Indices.Num() > 0;
+}
+
+void UglTFRuntimeCollisionDataProvider::GetResourceSizeEx(FResourceSizeEx& CumulativeResourceSize)
+{
+	Super::GetResourceSizeEx(CumulativeResourceSize);
+	CumulativeResourceSize.AddDedicatedSystemMemoryBytes(Vertices.GetAllocatedSize() + Indices.GetAllocatedSize());
 }

@@ -1124,7 +1124,7 @@ UStaticMesh* FglTFRuntimeParser::FinalizeStaticMesh(TSharedRef<FglTFRuntimeStati
 		else
 		{
 			BodySetup->CreatePhysicsMeshes();
-			ValidateCollisionProxiesCook(StaticMesh);
+			FinishCollisionProxiesCook(StaticMesh);
 		}
 	}
 	else if (StaticMeshConfig.bBuildComplexCollision || StaticMeshConfig.CollisionComplexity == ECollisionTraceFlag::CTF_UseComplexAsSimple)
@@ -1483,7 +1483,7 @@ UStaticMesh* FglTFRuntimeParser::LoadStaticMeshByName(const FString Name, const 
 	return nullptr;
 }
 
-void FglTFRuntimeParser::ValidateCollisionProxiesCook(UStaticMesh* StaticMesh)
+void FglTFRuntimeParser::FinishCollisionProxiesCook(UStaticMesh* StaticMesh)
 {
 	UBodySetup* BodySetup = StaticMesh->GetBodySetup();
 
@@ -1513,6 +1513,12 @@ void FglTFRuntimeParser::ValidateCollisionProxiesCook(UStaticMesh* StaticMesh)
 		BodySetup->CollisionTraceFlag = ECollisionTraceFlag::CTF_UseSimpleAsComplex;
 		BodySetup->bNeverNeedsCookedCollisionData = true;
 		BodySetup->InvalidatePhysicsData();
+	}
+
+	// the cooked collision has its own copy of the triangles
+	if (UglTFRuntimeCollisionDataProvider* CollisionDataProvider = Cast<UglTFRuntimeCollisionDataProvider>(BodySetup->GetOuter()))
+	{
+		CollisionDataProvider->ReleaseTriangles();
 	}
 }
 
@@ -1820,7 +1826,7 @@ void FglTFRuntimeParser::LoadStaticMeshRecursiveAsync(const FString& NodeName, c
 						StaticMeshContext->StaticMesh->GetBodySetup()->CreatePhysicsMeshesAsync(FOnAsyncPhysicsCookFinished::CreateLambda([StaticMeshContext, AsyncCallback](bool bSuccess)
 							{
 								UStaticMesh* StaticMesh = StaticMeshContext->StaticMesh;
-								StaticMeshContext->Parser->ValidateCollisionProxiesCook(StaticMesh);
+								StaticMeshContext->Parser->FinishCollisionProxiesCook(StaticMesh);
 								if (UActorComponent* ActorComponent = Cast<UActorComponent>(StaticMesh->GetOuter()))
 								{
 									ActorComponent->RecreatePhysicsState();

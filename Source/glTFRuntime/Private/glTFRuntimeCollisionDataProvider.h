@@ -22,11 +22,17 @@ public:
 
 	void SetTriangles(const TArray<FVector>& InVertices, const TArray<uint32>& InIndices);
 
+	// Frees the triangles once cooked: the cooked collision keeps its own copy. The body setup can not be cooked again afterwards.
+	void ReleaseTriangles();
+
 	virtual bool GetPhysicsTriMeshData(FTriMeshCollisionData* CollisionData, bool InUseAllTriData) override;
 	virtual bool ContainsPhysicsTriMeshData(bool InUseAllTriData) const override;
+
+	virtual void GetResourceSizeEx(FResourceSizeEx& CumulativeResourceSize) override;
 
 private:
 
 	TArray<FVector3f> Vertices;
 	TArray<FTriIndices> Indices;
+	bool bTrianglesReleased = false;
 };
