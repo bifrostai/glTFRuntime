@@ -925,6 +925,16 @@ struct FglTFRuntimeStaticMeshConfig
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "glTFRuntime")
 	bool bUseHighPrecisionTangentBasis;
 
+	// Recursive loaders only: nodes whose name starts with this prefix are not rendered,
+	// each of their primitives becomes a convex collision element. Defaults to "UCX_", empty disables it.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "glTFRuntime")
+	FString ConvexCollisionNodePrefix;
+
+	// Recursive loaders only: nodes whose name starts with this prefix are not rendered,
+	// their triangles become the mesh's triangle collision instead of the render data. Defaults to "COL_", empty disables it.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "glTFRuntime")
+	FString ComplexCollisionNodePrefix;
+
 	FglTFRuntimeStaticMeshConfig()
 	{
 		CacheMode = EglTFRuntimeCacheMode::ReadWrite;
@@ -944,6 +954,9 @@ struct FglTFRuntimeStaticMeshConfig
 		LODScreenSizeMultiplier = 2;
 		bBuildLumenCards = false;
 		bUseHighPrecisionTangentBasis = false;
+
+		ConvexCollisionNodePrefix = TEXT("UCX_");
+		ComplexCollisionNodePrefix = TEXT("COL_");
 	}
 };
 
@@ -1936,6 +1949,14 @@ struct FglTFRuntimeStaticMeshContext : public FGCObject
 	TArray<FglTFRuntimeMeshLOD> ContextLODs;
 	TMap<int32, int32> ContextLODsMap;
 
+	// Collision proxy nodes (see ConvexCollisionNodePrefix/ComplexCollisionNodePrefix), in mesh space
+	TArray<TArray<FVector>> CollisionConvexHulls;
+	TArray<FVector> CollisionVertices;
+	TArray<uint32> CollisionIndices;
+	// set by the async loader: FinalizeStaticMesh leaves the proxy cook to it, flagging bCollisionProxiesCookPending
+	bool bCookCollisionProxiesAsync = false;
+	bool bCollisionProxiesCookPending = false;
+
 	const int32 MeshIndex;
 
 	FglTFRuntimeStaticMeshContext(TSharedRef<FglTFRuntimeParser> InParser, const int32 InMeshIndex, const FglTFRuntimeStaticMeshConfig& InStaticMeshConfig);
@@ -2882,6 +2903,10 @@ protected:
 	TArray64<uint8> BinaryBuffer;
 
 	bool LoadMeshIntoMeshLOD(TSharedRef<FJsonObject> JsonMeshObject, FglTFRuntimeMeshLOD*& LOD, const FglTFRuntimeMaterialsConfig& MaterialsConfig);
+
+	bool IsCollisionProxyNode(const FglTFRuntimeNode& Node, const FglTFRuntimeStaticMeshConfig& StaticMeshConfig) const;
+	void LoadCollisionProxyNode(const FglTFRuntimeNode& Node, TSharedRef<FJsonObject> JsonMeshObject, FglTFRuntimeStaticMeshContext& StaticMeshContext);
+	void FinishCollisionProxiesCook(UStaticMesh* StaticMesh);
 
 	UStaticMesh* LoadStaticMesh_Internal(TSharedRef<FglTFRuntimeStaticMeshContext, ESPMode::ThreadSafe> StaticMeshContext);
 	UMaterialInterface* LoadMaterial_Internal(const int32 Index, const FString& MaterialName, TSharedRef<FJsonObject> JsonMaterialObject, const FglTFRuntimeMaterialsConfig& MaterialsConfig, const bool bUseVertexColors, UMaterialInterface* ForceBaseMaterial);
